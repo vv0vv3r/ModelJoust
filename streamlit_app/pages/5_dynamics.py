@@ -4,6 +4,7 @@ import streamlit as st
 
 from charts import ACCENT_COLOR, CATEGORY_AXIS, GRID_STYLE, LABEL_STYLE, bar_y_domain, highlight_best_worst, model_color_scale
 from db import fetch_all, last_n_evaluated_cutoff, supabase
+from metrics import add_last_known_price, direction_hit_rate
 from theme import apply_theme
 
 apply_theme()
@@ -57,13 +58,25 @@ else:
 st.subheader("Dynamiczne przełączanie vs jeden stały model")
 st.caption(
     "Średnie MAPE w wybranym zakresie — dla każdego modelu, gdyby był aktywny przez cały "
-    "okres, zestawione z MAPE wygenerowanym przez predykcje aktywnego danego dnia modelu."
+    "okres, zestawione z MAPE prognoz systemu, czyli modelu aktywnego w chwili prognozy."
 )
 
 SYSTEM_LABEL = "system"
 
-realized_df = system_df.merge(
-    pred_df, left_on=["log_date", "active_model"], right_on=["target_date", "model_type"]
+# Prognozę "systemu" na dzień D zrobił model aktywny w chwili prognozy, czyli
+# z OSTATNIEGO wiersza system_logs sprzed D. Wiersz z log_date = D powstaje
+# dopiero po poznaniu ceny z D (wybór uwzględnia już błędy z D), więc jego
+# użycie przypisywałoby systemowi w dni przełączenia prognozę zwycięskiego
+# pretendenta. Reguła jak w simulation/summarize.py (merge_asof bez dokładnych
+# dopasowań); pełna historia logów, żeby pierwszy dzień zakresu też miał model.
+target_days = pd.DataFrame({"target_date": sorted(pred_df["target_date"].unique())})
+active_at_forecast = pd.merge_asof(
+    target_days,
+    system_df_full[["log_date", "active_model"]].sort_values("log_date"),
+    left_on="target_date", right_on="log_date", allow_exact_matches=False,
+).dropna(subset=["active_model"])
+realized_df = active_at_forecast.merge(
+    pred_df, left_on=["target_date", "active_model"], right_on=["target_date", "model_type"]
 )
 
 comparison_rows = []
@@ -148,46 +161,36 @@ if comparison_rows:
     # --- Pełne zestawienie metryk (MAPE + MAE/RMSE/Bias/Trafność) ---
     st.caption("Pełne zestawienie metryk")
 
-    actual_series = (
-        pred_df.drop_duplicates("target_date").sort_values("target_date")[["target_date", "actual_value"]]
-        .reset_index(drop=True)
-    )
-    actual_series["prev_actual"] = actual_series["actual_value"].shift(1)
-    prev_actual_map = dict(zip(actual_series["target_date"], actual_series["prev_actual"]))
-
-    def _hit_rate(sub: pd.DataFrame) -> float | None:
-        hit_sub = sub.dropna(subset=["prev_actual"])
-        if hit_sub.empty:
-            return None
-        actual_dir = (hit_sub["actual_value"] - hit_sub["prev_actual"]) > 0
-        pred_dir = (hit_sub["predicted_value"] - hit_sub["prev_actual"]) > 0
-        return (actual_dir == pred_dir).mean() * 100
+    # Trafność kierunku względem ostatniej znanej ceny, bez modelu naiwnego
+    # i dni "bez zdania" (także dni, gdy aktywny był model naiwny) - reguła
+    # jak w simulation/summarize.py (szczegóły w metrics.py).
+    pred_df_lp = add_last_known_price(pred_df)
+    last_price_map = pred_df_lp.drop_duplicates("target_date").set_index("target_date")["last_price"]
 
     full_metrics_rows = []
     for model_type in model_order:
-        sub = pred_df[pred_df["model_type"] == model_type].copy()
+        sub = pred_df_lp[pred_df_lp["model_type"] == model_type]
         if sub.empty:
             continue
-        sub["prev_actual"] = sub["target_date"].map(prev_actual_map)
         full_metrics_rows.append({
             "Model": model_type,
             "MAPE (%)": (sub["error_value"].abs() / sub["actual_value"].abs()).mean() * 100,
             "MAE ($)": sub["error_value"].abs().mean(),
             "RMSE ($)": (sub["error_value"] ** 2).mean() ** 0.5,
             "Bias ($)": sub["error_value"].mean(),
-            "Trafność kierunku (%)": _hit_rate(sub),
+            "Trafność kierunku (%)": direction_hit_rate(sub),
         })
 
     if not realized_df.empty:
         realized_df = realized_df.copy()
-        realized_df["prev_actual"] = realized_df["target_date"].map(prev_actual_map)
+        realized_df["last_price"] = realized_df["target_date"].map(last_price_map)
         full_metrics_rows.append({
             "Model": SYSTEM_LABEL,
             "MAPE (%)": realized_mape,
             "MAE ($)": realized_df["error_value"].abs().mean(),
             "RMSE ($)": (realized_df["error_value"] ** 2).mean() ** 0.5,
             "Bias ($)": realized_df["error_value"].mean(),
-            "Trafność kierunku (%)": _hit_rate(realized_df),
+            "Trafność kierunku (%)": direction_hit_rate(realized_df),
         })
 
     def highlight_system_row(row: pd.Series) -> list[str]:
@@ -208,6 +211,7 @@ if comparison_rows:
             "Trafność kierunku (%)": "{:.1f}",
         }, na_rep="—").apply(highlight_best_worst, axis=0).apply(highlight_system_row, axis=1),
         hide_index=True,
+        placeholder="—",  # brakująca trafność kierunku (model naiwny); bez tego Streamlit pisze "None"
         width="stretch",
     )
 else:

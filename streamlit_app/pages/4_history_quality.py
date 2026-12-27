@@ -11,6 +11,7 @@ from charts import (
     padded_domain,
 )
 from db import fetch_all, last_n_evaluated_cutoff, supabase
+from metrics import add_last_known_price, direction_hit_rate
 from theme import apply_theme
 
 apply_theme()
@@ -89,18 +90,10 @@ axis_domain = [axis_start, df["target_date"].max()]
 st.subheader("Metryki błędu")
 st.caption("(W wybranym zakresie)")
 
-# Trafność kierunku: czy przewidziany kierunek zmiany (względem POPRZEDNIEGO
-# dnia sesyjnego) zgadza się z rzeczywistym. Punkt odniesienia to ostatnia
-# znana cena, wspólna dla wszystkich modeli na dany target_date - odtworzona
-# z samych evaluowanych predykcji (przesunięcie o 1 dzień sesyjny), bez
-# potrzeby osobnego zapytania do raw_data.
-actual_series = (
-    df.drop_duplicates("target_date").sort_values("target_date")[["target_date", "actual_value"]]
-    .reset_index(drop=True)
-)
-actual_series["prev_actual"] = actual_series["actual_value"].shift(1)
-prev_actual_map = dict(zip(actual_series["target_date"], actual_series["prev_actual"]))
-df["prev_actual"] = df["target_date"].map(prev_actual_map)
+# Trafność kierunku: względem ostatniej znanej ceny w chwili prognozy, bez
+# modelu naiwnego i dni "bez zdania" - reguła jak w simulation/summarize.py
+# (szczegóły w metrics.py).
+df = add_last_known_price(df)
 
 metrics_rows = []
 for model_type in model_order:
@@ -112,13 +105,7 @@ for model_type in model_order:
     rmse = (sub["error_value"] ** 2).mean() ** 0.5
     bias = sub["error_value"].mean()
 
-    hit_sub = sub.dropna(subset=["prev_actual"])
-    if not hit_sub.empty:
-        actual_dir = (hit_sub["actual_value"] - hit_sub["prev_actual"]) > 0
-        pred_dir = (hit_sub["predicted_value"] - hit_sub["prev_actual"]) > 0
-        hit_rate = (actual_dir == pred_dir).mean() * 100
-    else:
-        hit_rate = None
+    hit_rate = direction_hit_rate(sub)
 
     metrics_rows.append({
         "Model": model_type,
@@ -139,6 +126,7 @@ st.dataframe(
         "Trafność kierunku (%)": "{:.1f}",
     }, na_rep="—").apply(highlight_best_worst, axis=0),
     hide_index=True,
+    placeholder="—",  # brakująca trafność kierunku (model naiwny); bez tego Streamlit pisze "None"
     width="stretch",
 )
 

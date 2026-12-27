@@ -3,17 +3,19 @@ import pandas as pd
 import streamlit as st
 
 from charts import ACCENT_COLOR, CATEGORY_AXIS, LABEL_STYLE, bar_y_domain, model_color_scale
-from db import last_n_evaluated_cutoff, supabase
+from db import supabase
 from formatting import polish_plural
+from metrics import add_last_known_price, direction_hit_rate
 from theme import apply_theme
 
 apply_theme()
 
 st.title("Porównanie modeli")
 
-# Okno wyboru modelu aktywnego czytane z konfiguracji (zmienialne w panelu
-# admina) - metryki niżej to osobny, stały widok 30 dni i nie muszą
-# wskazywać tego samego modelu co wybór systemu.
+# Wszystkie metryki na tej stronie liczone w tym samym oknie, w którym system
+# wybiera model aktywny (rolling_mape_window_days z konfiguracji, zmienialne
+# w panelu admina) - MAPE wychodzi wtedy identyczne z kroczącym MAPE z
+# system_logs, a MAE/RMSE/trafność dotyczą tego samego okresu.
 window_resp = (
     supabase.table("pipeline_config")
     .select("value")
@@ -21,13 +23,8 @@ window_resp = (
     .eq("active", True)
     .execute()
 )
-window_days = window_resp.data[0]["value"] if window_resp.data else None
-selection_text = (
-    f"model aktywny wybierany wg MAPE z ostatnich {int(window_days)} dni"
-    if window_days is not None
-    else "model aktywny wybierany wg kroczącego MAPE"
-)
-st.caption(f"Metryki modeli z ostatnich 30 dni · {selection_text}")
+# Zapas na wypadek braku wiersza - wartość domyślna z config.py.
+window_days = int(window_resp.data[0]["value"]) if window_resp.data else 14
 
 # --- Dane ---
 models_resp = supabase.table("models_logs").select(
@@ -45,8 +42,17 @@ system_df = pd.DataFrame(log_resp.data or [])
 if system_df.empty:
     st.info("Brak jeszcze danych w system_logs.")
     st.stop()
-latest_mape = system_df.iloc[-1]["mape"] or {}
 active_model = system_df.iloc[-1]["active_model"]
+
+# Okno jak w prediction_evaluation.py: od (ostatni dzień - window_days) do
+# ostatniego dnia włącznie, czyli window_days + 1 dni kalendarzowych.
+window_end = pd.Timestamp(system_df.iloc[-1]["log_date"])
+window_start = window_end - pd.Timedelta(days=window_days)
+st.caption(
+    f"Metryki z okna, w którym system wybiera model aktywny: "
+    f"{window_start:%d.%m.%Y}–{window_end:%d.%m.%Y} "
+    f"(bieżący dzień i {window_days} poprzednich dni kalendarzowych)"
+)
 
 # --- Zestawienie modeli ---
 st.subheader("Zestawienie modeli")
@@ -80,16 +86,15 @@ st.divider()
 
 # --- Metryki ---
 st.subheader("Metryki")
-st.caption("(ostatnie 30 dni)")
+st.caption(f"(okno wyboru modelu aktywnego: {window_days + 1} dni kalendarzowych)")
 
 id_to_type = dict(zip(models_df["id"], models_df["model_type"]))
-# "30 dni" = 30 ostatnich dni z FAKTYCZNIE ewaluowaną predykcją
-recent_cutoff, _ = last_n_evaluated_cutoff(30)
 recent_resp = (
     supabase.table("model_predictions")
     .select("target_date, model_id, predicted_value, actual_value, error_value")
     .eq("status", "evaluated")
-    .gte("target_date", recent_cutoff)
+    .gte("target_date", f"{window_start:%Y-%m-%d}")
+    .lte("target_date", f"{window_end:%Y-%m-%d}")
     .execute()
 )
 recent_df = pd.DataFrame(recent_resp.data or [])
@@ -97,34 +102,25 @@ recent_df = pd.DataFrame(recent_resp.data or [])
 if not recent_df.empty:
     recent_df["target_date"] = pd.to_datetime(recent_df["target_date"])
     recent_df["model_type"] = recent_df["model_id"].map(id_to_type)
-
-    actual_series = (
-        recent_df.drop_duplicates("target_date").sort_values("target_date")[["target_date", "actual_value"]]
-        .reset_index(drop=True)
-    )
-    actual_series["prev_actual"] = actual_series["actual_value"].shift(1)
-    prev_actual_map = dict(zip(actual_series["target_date"], actual_series["prev_actual"]))
-    recent_df["prev_actual"] = recent_df["target_date"].map(prev_actual_map)
+    # Ostatnia znana cena = prognoza modelu naiwnego na ten sam dzień, więc
+    # pierwszy dzień okna też ma punkt odniesienia (metrics.py).
+    recent_df = add_last_known_price(recent_df)
 
     metric_rows = []
     for model_type in model_order:
         sub = recent_df[recent_df["model_type"] == model_type]
         if sub.empty:
             continue
+        # MAPE liczone tak jak w prediction_evaluation.py (krok 2) - w tym
+        # samym oknie daje tę samą wartość co kroczące MAPE w system_logs.
+        mape = ((sub["predicted_value"] - sub["actual_value"]).abs() / sub["actual_value"].abs()).mean() * 100
         mae = sub["error_value"].abs().mean()
         rmse = (sub["error_value"] ** 2).mean() ** 0.5
-
-        hit_sub = sub.dropna(subset=["prev_actual"])
-        if not hit_sub.empty:
-            actual_dir = (hit_sub["actual_value"] - hit_sub["prev_actual"]) > 0
-            pred_dir = (hit_sub["predicted_value"] - hit_sub["prev_actual"]) > 0
-            hit_rate = (actual_dir == pred_dir).mean() * 100
-        else:
-            hit_rate = None
+        hit_rate = direction_hit_rate(sub)
 
         metric_rows.append({
             "model": model_type,
-            "MAPE": latest_mape.get(model_type),
+            "MAPE": mape,
             "MAE": mae,
             "RMSE": rmse,
             "Trafność": hit_rate,
@@ -132,18 +128,27 @@ if not recent_df.empty:
 
     metrics_df = pd.DataFrame(metric_rows)
 
-    def metric_chart(value_col: str, title: str, fmt: str, higher_is_better: bool = False) -> alt.LayerChart:
+    def metric_chart(value_col: str, title: str, fmt: str, higher_is_better: bool = False) -> alt.LayerChart | None:
         sub_df = metrics_df.dropna(subset=[value_col]).copy()
+        if sub_df.empty:  # np. trafność kierunku, gdy w oknie jest tylko model naiwny
+            return None
         winner = sub_df["model"][sub_df[value_col].idxmax() if higher_is_better else sub_df[value_col].idxmin()]
         # Reszta słupków przygaszona (opacity), zwycięzca w pełnej sile +
         # złota obwódka
         sub_df["is_winner"] = sub_df["model"] == winner
 
+        # Oś x zawsze ze wszystkimi modelami z tabeli - model bez wartości
+        # (model naiwny w trafności kierunku: nie wskazuje kierunku) dostaje
+        # zamiast słupka napis "nie dotyczy", a nie zero, które wyglądałoby
+        # jak najgorszy wynik.
+        x_domain = [m for m in model_order if m in set(metrics_df["model"])]
+        na_df = metrics_df[metrics_df[value_col].isna()][["model"]]
+
         bars = (
             alt.Chart(sub_df)
             .mark_bar()
             .encode(
-                x=alt.X("model:N", title=None, sort=model_order, axis=CATEGORY_AXIS),
+                x=alt.X("model:N", title=None, sort=x_domain, scale=alt.Scale(domain=x_domain), axis=CATEGORY_AXIS),
                 y=alt.Y(f"{value_col}:Q", title=title, scale=alt.Scale(domain=bar_y_domain(sub_df[value_col]))),
                 color=alt.Color("model:N", scale=model_color_scale(model_order), legend=None),
                 opacity=alt.condition("datum.is_winner", alt.value(1.0), alt.value(0.4)),
@@ -166,19 +171,37 @@ if not recent_df.empty:
                 tooltip=alt.value(None),
             )
         )
-        return (bars + labels).properties(height=240)
+        layers = [bars, labels]
+        if not na_df.empty:
+            layers.append(
+                alt.Chart(na_df)
+                .mark_text(dy=-12, fontSize=12, fontStyle="italic", color="#64748b")
+                .encode(
+                    x=alt.X("model:N", sort=x_domain),
+                    y=alt.datum(0),
+                    text=alt.value("nie dotyczy"),
+                    tooltip=alt.value(None),
+                )
+            )
+        return alt.layer(*layers).properties(height=240)
+
+    def _show_chart(chart: alt.LayerChart | None) -> None:
+        if chart is None:
+            st.caption("Brak danych do tej miary w oknie.")
+        else:
+            st.altair_chart(chart, width="stretch")
 
     st.caption("Najlepszy wynik w danej kategorii jest wyróżniony")
     row1 = st.columns(2)
     with row1[0]:
-        st.altair_chart(metric_chart("MAPE", "MAPE (%)", ".2f"), width="stretch")
+        _show_chart(metric_chart("MAPE", "MAPE (%)", ".2f"))
     with row1[1]:
-        st.altair_chart(metric_chart("MAE", "MAE ($)", ".2f"), width="stretch")
+        _show_chart(metric_chart("MAE", "MAE ($)", ".2f"))
 
     row2 = st.columns(2)
     with row2[0]:
-        st.altair_chart(metric_chart("RMSE", "RMSE ($)", ".2f"), width="stretch")
+        _show_chart(metric_chart("RMSE", "RMSE ($)", ".2f"))
     with row2[1]:
-        st.altair_chart(metric_chart("Trafność", "Trafność kierunku (%)", ".1f", higher_is_better=True), width="stretch")
+        _show_chart(metric_chart("Trafność", "Trafność kierunku (%)", ".1f", higher_is_better=True))
 else:
-    st.info("Brak ocenionych predykcji z ostatnich 30 dni.")
+    st.info("Brak ocenionych predykcji w oknie wyboru modelu aktywnego.")
