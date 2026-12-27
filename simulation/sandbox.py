@@ -28,5 +28,5 @@ _db_client.STORAGE_BUCKET = "models"
 sys.modules["db_client"] = _db_client
 
 _llm_comment = types.ModuleType("llm_comment")
-_llm_comment.build_llm_comment = lambda model_type, shap_values, predicted_value: None
+_llm_comment.build_llm_comment = lambda model_type, shap_values, predicted_value, last_price: None
 sys.modules["llm_comment"] = _llm_comment

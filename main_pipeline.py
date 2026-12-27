@@ -161,7 +161,9 @@ def main(as_of_date: pd.Timestamp | None = None):
             # (bootstrap zawsze wymusza retrain=True) - bezpieczne bez .get().
             model_id = model_info["id"]
 
-        llm_comment = build_llm_comment(model_type, result["shap_values"], result["predicted_value"])
+        llm_comment = build_llm_comment(
+            model_type, result["shap_values"], result["predicted_value"], today_data["last_actual_y_level"]
+        )
         save_prediction(model_id, next_session_date, result, llm_comment)
 
         todays_predictions[model_type] = result

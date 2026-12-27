@@ -22,9 +22,9 @@ _build_llm_comment = main_pipeline.build_llm_comment
 _llm_enabled = True
 
 
-def _llm_comment_if_enabled(model_type, shap_values, predicted_value):
+def _llm_comment_if_enabled(model_type, shap_values, predicted_value, last_price):
     if _llm_enabled:
-        return _build_llm_comment(model_type, shap_values, predicted_value)
+        return _build_llm_comment(model_type, shap_values, predicted_value, last_price)
     return None
 
 
