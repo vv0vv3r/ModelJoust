@@ -89,6 +89,22 @@ st.divider()
 st.subheader("Oś czasu retreningów")
 timeline_df = df.dropna(subset=["train_end_date"])
 
+# Oś kończy się na dniu ostatniego przebiegu potoku (ostatni log_date w
+# system_logs), a nie na ostatnim retreningu - widać wtedy także okres bez
+# retreningów. Brak logów -> zakres z samych dat retreningów.
+last_log = (
+    supabase.table("system_logs").select("log_date").order("log_date", desc=True).limit(1).execute()
+)
+axis_start = timeline_df["train_end_date"].min()
+axis_end = timeline_df["train_end_date"].max()
+if last_log.data:
+    axis_end = max(axis_end, pd.to_datetime(last_log.data[0]["log_date"]))
+
+
+def _vl_date(ts: pd.Timestamp) -> alt.DateTime:
+    return alt.DateTime(year=ts.year, month=ts.month, date=ts.day)
+
+
 timeline = (
     alt.Chart(timeline_df)
     .mark_circle(size=160)
@@ -97,7 +113,7 @@ timeline = (
             "train_end_date:T",
             title=None,
             axis=adaptive_time_axis(timeline_df["train_end_date"].min()),
-            scale=alt.Scale(nice=False),
+            scale=alt.Scale(domain=[_vl_date(axis_start), _vl_date(axis_end)], nice=False),
         ),
         y=alt.Y("model_type:N", title=None, sort=model_order, axis=alt.Axis(**GRID_STYLE)),
         color=alt.Color("powód:N", title=None, scale=reason_color_scale),
