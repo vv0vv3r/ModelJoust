@@ -95,7 +95,8 @@ timeline_df = df.dropna(subset=["train_end_date"])
 last_log = (
     supabase.table("system_logs").select("log_date").order("log_date", desc=True).limit(1).execute()
 )
-axis_start = timeline_df["train_end_date"].min()
+# Kilka dni zapasu przed pierwszym treningiem, żeby kropki na początku osi nie były ucięte.
+axis_start = timeline_df["train_end_date"].min() - pd.Timedelta(days=5)
 axis_end = timeline_df["train_end_date"].max()
 if last_log.data:
     axis_end = max(axis_end, pd.to_datetime(last_log.data[0]["log_date"]))
